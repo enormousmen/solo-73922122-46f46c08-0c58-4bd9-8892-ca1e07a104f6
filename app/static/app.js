@@ -48,8 +48,7 @@ function layerStateLabel(state) {
   }[state] || state;
 }
 
-function banner(message, kind = "info") {
-  const el = $("#banner");
+function banner(message, kind = "info") {  const el = $("#banner");
   if (!message) {
     el.classList.add("hidden");
     el.textContent = "";
@@ -101,6 +100,81 @@ async function act(key, fn) {
   }
 }
 
+function diskRoleLabel(role) {
+  return { old: "旧盘", new: "替换盘" }[role] || role;
+}
+
+function slideStatusLabel(status) {
+  return {
+    copying: "搬迁中",
+    switching: "切换中",
+    done: "已完成",
+    failed: "失败",
+  }[status] || status;
+}
+
+function renderDisk(snapshot) {
+  const disk = snapshot.disk;
+  if (!disk) return;
+  $("#disk-active").textContent = diskRoleLabel(disk.active);
+  $("#disk-active-dir").textContent = disk.active_dir;
+  $("#disk-new-dir").textContent = disk.new_dir;
+  $("#disk-old-dir").textContent = disk.old_dir;
+  $("#disk-new").textContent = disk.active === "new" ? "已启用" : "待换入";
+  $("#disk-old-status").textContent = disk.removable_dir
+    ? "可卸载"
+    : disk.active === "old"
+      ? "使用中"
+      : "—";
+  $("#disk-old-card").classList.toggle("disk-removable", Boolean(disk.removable_dir));
+
+  const current = disk.current;
+  const running = current && ["copying", "switching"].includes(current.status);
+  const wrap = $("#disk-progress-wrap");
+  wrap.classList.toggle("hidden", !running);
+  if (current && running) {
+    const pct = Math.max(0, Math.min(100, current.percent || 0));
+    $("#disk-progress-fill").style.width = `${pct}%`;
+    const parts = [
+      `${current.id} · ${slideStatusLabel(current.status)}`,
+      `${current.layers_copied}/${current.layers_total} 层`,
+      `${fmtBytes(current.bytes_copied)} / ${fmtBytes(current.bytes_total)}`,
+    ];
+    if (current.waiting_layers) {
+      parts.push(`未完成复制 ${current.waiting_layers} 个，进度保留`);
+    }
+    $("#disk-progress-text").textContent = parts.join(" · ");
+  }
+
+  const btn = $("#disk-swap-btn");
+  const swapKey = "disk:swap";
+  btn.disabled =
+    !disk.can_swap || running || state.busyActions.has(swapKey);
+  btn.textContent = running ? "换盘中…" : "换盘到替换盘";
+
+  const last = disk.last_result;
+  const result = $("#disk-result");
+  if (!last) {
+    result.textContent = "尚未换过盘";
+    result.className = "disk-result muted";
+  } else if (last.status === "done") {
+    result.textContent =
+      `换盘结果：${last.id} 已完成，${last.layers_total} 个完整层已在当前盘可用` +
+      (disk.removable_dir ? `；旧盘 ${disk.removable_dir} 可以卸载` : "");
+    result.className = "disk-result ok";
+  } else if (last.status === "failed") {
+    result.textContent = `换盘结果：${last.id} 失败 —— ${last.error || "未知错误"}；继续使用旧盘`;
+    result.className = "disk-result error";
+  } else {
+    result.textContent = `换盘结果：${last.id} ${slideStatusLabel(last.status)}`;
+    result.className = "disk-result";
+  }
+
+  $("#disk-hint").textContent = disk.accepting_pulls
+    ? "换盘期间暂缓接收新拉取，工单仍可查看"
+    : "换盘进行中：暂缓接收新拉取，工单仍可查看";
+}
+
 async function refresh() {
   try {
     const snapshot = await api("/api/state");
@@ -120,6 +194,7 @@ async function refresh() {
 function render(snapshot) {
   if (!snapshot) return;
   renderQuota(snapshot);
+  renderDisk(snapshot);
   renderImages(snapshot);
   renderActiveLayers(snapshot);
   renderOrders(snapshot);
@@ -218,10 +293,16 @@ function renderImages(snapshot) {
 
     const actions = node.querySelector(".card-actions");
     const pullKey = `pull:${image.name}`;
+    const accepting = !snapshot.disk || snapshot.disk.accepting_pulls;
     const pullBtn = document.createElement("button");
     pullBtn.className = "primary";
     pullBtn.textContent = "拉取";
-    pullBtn.disabled = image.complete || image.active_orders.length > 0 || state.busyActions.has(pullKey);
+    pullBtn.disabled =
+      image.complete ||
+      image.active_orders.length > 0 ||
+      !accepting ||
+      state.busyActions.has(pullKey);
+    pullBtn.title = accepting ? "" : "换盘进行中，暂缓接收新的拉取";
     pullBtn.addEventListener("click", () =>
       act(pullKey, () => api("/api/pulls", {
         method: "POST",
@@ -420,6 +501,12 @@ function renderActivity(snapshot) {
 }
 
 function start() {
+  const swap = $("#disk-swap-btn");
+  if (swap) {
+    swap.addEventListener("click", () =>
+      act("disk:swap", () => api("/api/disk/swap", { method: "POST" }))
+    );
+  }
   refresh();
   state.timer = setInterval(refresh, POLL_MS);
 }

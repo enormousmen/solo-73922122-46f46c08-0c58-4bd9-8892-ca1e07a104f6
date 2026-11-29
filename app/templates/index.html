@@ -43,6 +43,39 @@
       <p class="complete-images" id="complete-images">暂无齐备镜像</p>
     </section>
 
+    <section class="panel disk-panel">
+      <div class="panel-head">
+        <h2>缓存盘</h2>
+        <span class="muted">完整层所在盘；临时层与控制状态留在工作卷</span>
+      </div>
+      <div class="disk-grid">
+        <div class="disk-card" id="disk-active-card">
+          <span class="muted">当前用盘</span>
+          <b id="disk-active">--</b>
+          <code id="disk-active-dir" class="disk-dir">--</code>
+        </div>
+        <div class="disk-card">
+          <span class="muted">替换盘</span>
+          <b id="disk-new">--</b>
+          <code id="disk-new-dir" class="disk-dir">--</code>
+        </div>
+        <div class="disk-card" id="disk-old-card">
+          <span class="muted">旧盘</span>
+          <b id="disk-old-status">--</b>
+          <code id="disk-old-dir" class="disk-dir">--</code>
+        </div>
+      </div>
+      <div class="disk-progress hidden" id="disk-progress-wrap">
+        <div class="progress"><div class="progress-fill" id="disk-progress-fill"></div></div>
+        <p class="muted" id="disk-progress-text">--</p>
+      </div>
+      <div class="disk-actions">
+        <button class="primary" id="disk-swap-btn">换盘到替换盘</button>
+        <span class="muted" id="disk-hint">换盘期间暂缓接收新拉取，工单仍可查看</span>
+      </div>
+      <p class="disk-result" id="disk-result">尚未换过盘</p>
+    </section>
+
     <div id="banner" class="banner hidden" role="status"></div>
 
     <section class="panel">

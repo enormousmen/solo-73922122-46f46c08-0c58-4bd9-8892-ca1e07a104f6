@@ -169,6 +169,7 @@ def test_cancel_last_order_stops_copy_and_removes_temp(build):
     o1 = manager.request_pull("a")
     wait_until(lambda: layer_state(manager, base.digest)["bytes_done"] > 0)
     manager.cancel_order(o1["id"])
+    wait_until(lambda: not list(manager.tmp_dir.glob("*.part")))
     # No temp file remains and accounting is released.
     assert not list(manager.tmp_dir.glob("*.part"))
     state = manager.state()
@@ -299,6 +300,7 @@ def test_corrupt_source_fails_order_and_releases_space(build, tmp_path):
     catalog.layers["a"].source.write_bytes(b"x" * 200_000)
     manager.request_pull("img")
     wait_until(lambda: order_state(manager, manager.state()["orders"][0]["id"])["status"] == "failed")
+    wait_until(lambda: not list(manager.tmp_dir.glob("*.part")))
     state = manager.state()
     assert state["quota"]["accounted_bytes"] == 0
     assert not list(manager.tmp_dir.glob("*.part"))

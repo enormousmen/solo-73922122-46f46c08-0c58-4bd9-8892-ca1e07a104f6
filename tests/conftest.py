@@ -69,6 +69,8 @@ def build(tmp_path: Path):
         settings = Settings(
             quota_bytes=quota,
             data_dir=tmp_path / "data",
+            old_disk_dir=tmp_path / "disk-old",
+            new_disk_dir=tmp_path / "disk-new",
             catalog_path=tmp_path / "unused.yaml",
             chunk_bytes=chunk,
             delay_ms=delay_ms,

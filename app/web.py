@@ -106,4 +106,12 @@ def create_app(
             return conflict("retain 必须是布尔值", 400)
         return jsonify(manager.set_retained(name, retain))
 
+    @app.post("/api/disk/swap")
+    def swap_disk():
+        return jsonify(manager.start_disk_swap()), 202
+
+    @app.get("/api/disk")
+    def disk_state():
+        return jsonify(manager.state()["disk"])
+
     return app

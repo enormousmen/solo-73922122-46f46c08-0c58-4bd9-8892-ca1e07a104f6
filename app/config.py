@@ -60,7 +60,12 @@ class Settings:
     """Immutable settings object, easy to construct explicitly in tests."""
 
     quota_bytes: int | None = None
+    # Working volume: temp layer partials, pins and cache-disk control state.
     data_dir: Path = Path("data")
+    # Complete layers live on the active cache disk.  ``None`` derives a
+    # default under ``data_dir`` so local runs and tests need no extra setup.
+    old_disk_dir: Path | None = None
+    new_disk_dir: Path | None = None
     catalog_path: Path = Path("catalog/catalog.yaml")
     chunk_bytes: int = 256 * 1024
     delay_ms: int = 50
@@ -75,13 +80,23 @@ class Settings:
             raise ValueError("delay_ms must not be negative")
         if self.quota_bytes is not None and self.quota_bytes <= 0:
             raise ValueError("quota_bytes must be positive")
+        if (
+            self.old_disk_dir is not None
+            and self.new_disk_dir is not None
+            and self.old_disk_dir.resolve() == self.new_disk_dir.resolve()
+        ):
+            raise ValueError("old_disk_dir and new_disk_dir must differ")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "Settings":
         env = os.environ if env is None else env
+        old_disk = env.get("CACHE_OLD_DISK_DIR")
+        new_disk = env.get("CACHE_NEW_DISK_DIR")
         return cls(
             quota_bytes=parse_size(env.get("CACHE_QUOTA_BYTES")),
             data_dir=Path(env.get("CACHE_DATA_DIR", "data")),
+            old_disk_dir=Path(old_disk) if old_disk else None,
+            new_disk_dir=Path(new_disk) if new_disk else None,
             catalog_path=Path(env.get("CACHE_CATALOG", "catalog/catalog.yaml")),
             chunk_bytes=parse_size(env.get("COPY_CHUNK_BYTES"), 256 * 1024) or 256 * 1024,
             delay_ms=int(env.get("COPY_DELAY_MS", "50")),

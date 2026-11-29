@@ -97,3 +97,33 @@ def test_bad_requests(client):
     assert c.post("/api/pulls", json={"image": "ghost"}).status_code == 404
     assert c.post("/api/pulls/P-9999/cancel").status_code == 404
     assert c.post("/api/images/ghost/retain", json={"retain": True}).status_code == 404
+
+
+def test_disk_endpoints_and_swap_over_http(client):
+    c, manager, catalog = client
+    c.post("/api/pulls", json={"image": "app"})
+    wait_until(
+        lambda: c.get("/api/state").get_json()["totals"]["complete_images"] == 1,
+        timeout=10,
+    )
+    disk = c.get("/api/disk").get_json()
+    assert disk["active"] == "old"
+    assert disk["can_swap"] is True
+
+    started = c.post("/api/disk/swap")
+    assert started.status_code == 202
+    assert started.get_json()["status"] in ("copying", "switching", "done")
+    wait_until(
+        lambda: c.get("/api/state").get_json()["disk"]["current"]["status"]
+        in ("done", "failed"),
+        timeout=10,
+    )
+    state = c.get("/api/state").get_json()
+    assert state["disk"]["current"]["status"] == "done"
+    assert state["disk"]["active"] == "new"
+    assert state["disk"]["removable_dir"] is not None
+    assert "app" in state["complete_images"]
+    # A second swap is a conflict: there is nothing left to swap to.
+    assert c.post("/api/disk/swap").status_code == 409
+    # Unknown swap target is still a normal 404-style error surface.
+    assert c.get("/api/disk").get_json()["last_result"]["status"] == "done"

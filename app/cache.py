@@ -16,13 +16,32 @@ Design notes
 * Every active pull holds a reference on each layer it still needs.  A layer
   copy is cancelled only when its last reference disappears.  Space is
   released only after the partial temp file has been deleted.
+
+Cache disk migration
+--------------------
+Complete layers live on the *active cache disk*.  The working volume
+(``data_dir``) only keeps temp partials, ``pins.json`` and a small control
+file (``cache_disk.json``) naming the active disk.  Two independent mounts
+model the old disk and the empty replacement, with complete layers in each
+mount's ``layers/`` directory.
+
+A migration copies every complete layer from the old mount to the replacement
+mount, verifies sizes, and only then persists the switch.  While it runs new
+pulls are refused, but existing orders stay visible and paused layers keep
+their partial temp files.  A paused layer's partial is on the working volume,
+so it survives the swap; releasing it later resumes from the same byte offset
+and the finished layer is published on the replacement disk.  Any failure
+before the switch is persisted leaves the old disk active and the cache
+intact.  Only a successful switch makes the old mount safe to unmount.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import shutil
 import threading
 from collections import deque
 from dataclasses import dataclass
@@ -103,10 +122,47 @@ class LayerJob:
         # job can no longer be aborted, so accounting cannot diverge from disk.
         self.finalizing = False
         self.stop_event = threading.Event()
+        # Released while a disk migration is running so a paused copy can be
+        # handed control cleanly; the copy thread waits on it between chunks.
+        self.lease = threading.Event()
+        self.lease.set()
+        # Set while the copy thread is parked waiting for a resume.  A disk
+        # swap waits for every live job to be parked (or finished) before it
+        # moves files, so no layer can complete during the switch.
+        self.parked = threading.Event()
+        self.paused_by_slide = False
+        # Never clear while the thread runs: lets shutdown wait for threads.
+        self.finished = threading.Event()
         self.done = threading.Event()
         self.hasher = hashlib.sha256()
         self.error: str | None = None
         self.thread: threading.Thread | None = None
+
+    @property
+    def digest(self) -> str:
+        return self.spec.digest
+
+
+@dataclass
+class Slide:
+    """One cache-disk swap: old mount -> empty replacement mount."""
+
+    id: str
+    status: str  # copying | switching | done | failed
+    from_dir: Path
+    to_dir: Path
+    started_at: str
+    finished_at: str | None = None
+    bytes_total: int = 0
+    bytes_copied: int = 0
+    layers_total: int = 0
+    layers_copied: int = 0
+    waiting_layers: int = 0
+    error: str | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.status in ("copying", "switching")
 
 
 @dataclass
@@ -121,9 +177,22 @@ class CacheManager:
         self.catalog = catalog
         self.settings = settings
         self.data_dir = Path(settings.data_dir)
-        self.layers_dir = self.data_dir / "layers"
+        self.layers_dir = self.data_dir / "layers"  # unset until disk resolved
         self.tmp_dir = self.data_dir / "tmp"
         self.pins_file = self.data_dir / "pins.json"
+        # Control state for the cache disk lives on the working volume so a
+        # swapped-out disk can be physically removed without losing the record.
+        self.disk_state_file = self.data_dir / "cache_disk.json"
+        self.old_disk_dir = Path(
+            settings.old_disk_dir
+            if settings.old_disk_dir is not None
+            else self.data_dir / "cache-old"
+        )
+        self.new_disk_dir = Path(
+            settings.new_disk_dir
+            if settings.new_disk_dir is not None
+            else self.data_dir / "cache-new"
+        )
 
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
@@ -141,10 +210,111 @@ class CacheManager:
         self._pins: set[str] = set()
         self._activity: deque[dict[str, str]] = deque(maxlen=100)
 
-        self.layers_dir.mkdir(parents=True, exist_ok=True)
-        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self._active_role = "old"
+        self._slides: deque[Slide] = deque(maxlen=20)
+        self._slide_seq = 0
+        self._slide: Slide | None = None
+        self._slide_thread: threading.Thread | None = None
+        self._shutting_down = False
+        self._accepting_pulls = True
+
+        for directory in (self.data_dir, self.tmp_dir, self.old_disk_dir, self.new_disk_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        self._load_disk_state()
+        self._resolve_layers_dir()
         self._load_pins()
         self._recover()
+
+    # ------------------------------------------------------------------
+    # cache disk resolution
+    # ------------------------------------------------------------------
+    def _disk_dir(self, role: str) -> Path:
+        return self.old_disk_dir if role == "old" else self.new_disk_dir
+
+    def _resolve_layers_dir(self) -> None:
+        """Pick the directory complete layers are read from and written to.
+
+        The control record is authoritative: after a swap the new disk may be
+        present while the old one has been removed, so falling back based on
+        what happens to exist would silently resurrect an unswapped cache.
+        """
+        self.layers_dir = self._disk_dir(self._active_role) / "layers"
+        self.layers_dir.mkdir(parents=True, exist_ok=True)
+
+    def _load_disk_state(self) -> None:
+        try:
+            raw = json.loads(self.disk_state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        role = raw.get("active")
+        if role not in ("old", "new"):
+            return
+        self._active_role = role
+        slides = raw.get("slides")
+        if isinstance(slides, list):
+            for item in slides[-20:]:
+                slide = self._slide_from_dict(item)
+                if slide is not None:
+                    self._slides.append(slide)
+                    try:
+                        num = int(slide.id.lstrip("M"))
+                        self._slide_seq = max(self._slide_seq, num)
+                    except ValueError:
+                        pass
+        if role == "new" and self._slides:
+            self._log_locked(
+                "info", f"载入换盘控制状态：当前使用替换盘（{self.new_disk_dir}）"
+            )
+
+    def _save_disk_state_locked(self) -> None:
+        payload = {
+            "active": self._active_role,
+            "slides": [self._slide_to_dict(slide) for slide in self._slides],
+        }
+        tmp = self.disk_state_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.disk_state_file)
+
+    @staticmethod
+    def _slide_to_dict(slide: Slide) -> dict[str, Any]:
+        return {
+            "id": slide.id,
+            "status": slide.status,
+            "from_dir": str(slide.from_dir),
+            "to_dir": str(slide.to_dir),
+            "started_at": slide.started_at,
+            "finished_at": slide.finished_at,
+            "bytes_total": slide.bytes_total,
+            "bytes_copied": slide.bytes_copied,
+            "layers_total": slide.layers_total,
+            "layers_copied": slide.layers_copied,
+            "waiting_layers": slide.waiting_layers,
+            "error": slide.error,
+        }
+
+    @staticmethod
+    def _slide_from_dict(item: Any) -> Slide | None:
+        if not isinstance(item, dict):
+            return None
+        try:
+            return Slide(
+                id=str(item["id"]),
+                status=str(item["status"]),
+                from_dir=Path(str(item["from_dir"])),
+                to_dir=Path(str(item["to_dir"])),
+                started_at=str(item.get("started_at") or ""),
+                finished_at=item.get("finished_at"),
+                bytes_total=int(item.get("bytes_total") or 0),
+                bytes_copied=int(item.get("bytes_copied") or 0),
+                layers_total=int(item.get("layers_total") or 0),
+                layers_copied=int(item.get("layers_copied") or 0),
+                waiting_layers=int(item.get("waiting_layers") or 0),
+                error=item.get("error"),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
     # ------------------------------------------------------------------
     # startup / persistence
@@ -171,6 +341,13 @@ class CacheManager:
                 leftover.unlink()
             except OSError:
                 pass
+        # A process killed while publishing a layer may leave its staging copy
+        # on the cache disk; it was never verified/published, so drop it.
+        for leftover in self.layers_dir.glob("*.incoming"):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
         restored = 0
         for digest, rt in self._layers.items():
             path = self._final_path(digest)
@@ -187,6 +364,25 @@ class CacheManager:
                     pass
         if restored:
             self._log_locked("info", f"启动恢复：磁盘上已有 {restored} 个完整层")
+        # A migration that was cut short by a restart either never switched, in
+        # which case the old disk is still active and the swap failed, or it
+        # had already persisted the switch, in which case the replacement is
+        # authoritative and the swap did complete.
+        interrupted = [slide for slide in self._slides if slide.active]
+        for slide in interrupted:
+            slide.finished_at = _utcnow()
+            if self._active_role == "new":
+                slide.status = "done"
+                slide.error = None
+            else:
+                slide.status = "failed"
+                slide.error = "进程重启，换盘未完成，仍使用原盘"
+        self._prune_incomplete_active_disk_locked()
+        if interrupted:
+            try:
+                self._save_disk_state_locked()
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # paths / small helpers
@@ -289,6 +485,7 @@ class CacheManager:
                     "delay_ms": self.settings.delay_ms,
                     "data_dir": str(self.data_dir),
                 },
+                "disk": self._disk_state_locked(),
                 "totals": {
                     "images": len(images),
                     "complete_images": len(complete_images),
@@ -425,6 +622,382 @@ class CacheManager:
         return orders[: self.settings.max_orders]
 
     # ------------------------------------------------------------------
+    # cache disk swap
+    # ------------------------------------------------------------------
+    def _new_slide_locked(self) -> Slide:
+        self._slide_seq += 1
+        slide = Slide(
+            id=f"M{self._slide_seq:04d}",
+            status="copying",
+            from_dir=self.old_disk_dir,
+            to_dir=self.new_disk_dir,
+            started_at=_utcnow(),
+        )
+        self._slides.appendleft(slide)
+        self._slide = slide
+        self._save_disk_state_locked()
+        return slide
+
+    def start_disk_swap(self) -> dict[str, Any]:
+        """Copy complete layers to the replacement disk, then activate it.
+
+        Returns the new slide immediately; the swap parks any running copies
+        between chunks, so a paused layer simply keeps its partial progress
+        while complete layers move to the replacement disk.
+        """
+        with self._lock:
+            if self._slide is not None and self._slide.active:
+                raise Conflict(f"换盘 {self._slide.id} 正在进行中")
+            if self._active_role != "old":
+                raise Conflict("当前已在替换盘上，没有旧盘可换")
+            slide = self._new_slide_locked()
+            layers = [rt for rt in self._layers.values() if rt.complete]
+            slide.layers_total = len(layers)
+            slide.bytes_total = sum(rt.spec.size_bytes for rt in layers)
+            self._accepting_pulls = False
+            self._log_locked(
+                "info",
+                f"{slide.id} 开始换盘：{len(layers)} 个完整层，"
+                f"{slide.bytes_total} 字节，迁往替换盘",
+            )
+            thread = threading.Thread(
+                target=self._slide_worker,
+                args=(slide,),
+                name=f"swap-{slide.id}",
+                daemon=True,
+            )
+            self._slide_thread = thread
+            thread.start()
+            return self._slide_state_locked(slide)
+
+    def _slide_state_locked(self, slide: Slide) -> dict[str, Any]:
+        return {
+            "id": slide.id,
+            "status": slide.status,
+            "from_dir": str(slide.from_dir),
+            "to_dir": str(slide.to_dir),
+            "started_at": slide.started_at,
+            "finished_at": slide.finished_at,
+            "bytes_total": slide.bytes_total,
+            "bytes_copied": slide.bytes_copied,
+            "layers_total": slide.layers_total,
+            "layers_copied": slide.layers_copied,
+            "waiting_layers": slide.waiting_layers,
+            "error": slide.error,
+            "percent": (
+                slide.bytes_copied / slide.bytes_total * 100.0
+                if slide.bytes_total
+                else (100.0 if slide.status in ("done",) else 0.0)
+            ),
+        }
+
+    def _disk_state_locked(self) -> dict[str, Any]:
+        last_done = next(
+            (slide for slide in self._slides if slide.status == "done"), None
+        )
+        # While a swap runs ``current`` is that live slide.  After it ends, keep
+        # showing the most recent result so the page reports the swap outcome.
+        current = self._slide if self._slide is not None else (
+            self._slides[0] if self._slides else None
+        )
+        active_dir = self._disk_dir(self._active_role)
+        other_dir = self._disk_dir("new" if self._active_role == "old" else "old")
+        return {
+            "active": self._active_role,
+            "active_dir": str(active_dir),
+            "layers_dir": str(self.layers_dir),
+            "old_dir": str(self.old_disk_dir),
+            "new_dir": str(self.new_disk_dir),
+            "other_dir": str(other_dir),
+            # The old mount can only be detached once a swap switched away
+            # from it; until then it is the live cache.
+            "removable_dir": (
+                str(self._disk_dir("old")) if last_done is not None else None
+            ),
+            "can_swap": self._active_role == "old"
+            and not (self._slide is not None and self._slide.active),
+            "accepting_pulls": self._accepting_pulls,
+            "current": (
+                self._slide_state_locked(current) if current is not None else None
+            ),
+            "last_result": (
+                self._slide_state_locked(self._slides[0])
+                if self._slides
+                else None
+            ),
+            "history": [
+                self._slide_state_locked(slide) for slide in list(self._slides)[:8]
+            ],
+        }
+
+    def _wait_quiescent_locked(self, slide: Slide, jobs: list[LayerJob]) -> bool:
+        """Wait until every live copy is parked or has stopped.
+
+        Every job in ``jobs`` gets its lease revoked.  A paused layer is
+        already parked (its partial temp file holds the byte progress and a
+        swap must not restart or truncate it); a running copy parks between
+        chunks.  A copy that already committed to verification cannot be
+        paused, so the swap waits for it to publish on the old disk first;
+        that layer is then treated as complete and copied like any other.
+        """
+        warned = False
+        while True:
+            if self._shutting_down or slide.status == "failed":
+                return False
+            live = [job for job in jobs if not job.finished.is_set()]
+            if not live:
+                return True
+            for job in live:
+                if job.finalizing:
+                    # Too late to park: it will finish on the old disk.
+                    if not warned:
+                        warned = True
+                        self._log_locked(
+                            "warn",
+                            f"{slide.id} 等待一个正在校验收尾的层完成后再迁移",
+                        )
+                    continue
+                job.lease.clear()
+                if job.paused and not job.paused_by_slide:
+                    job.paused_by_slide = True
+                if not job.paused and not warned:
+                    warned = True
+                    self._log_locked(
+                        "warn",
+                        f"{slide.id} 有层未暂停，等待当前块写入后暂缓，再校验并切换",
+                    )
+            if all(
+                job.parked.is_set() and not job.finalizing for job in live
+            ):
+                return True
+            self._cond.wait(timeout=0.5)
+
+    def _hold_jobs_locked(self, jobs: list[LayerJob]) -> None:
+        if not jobs:
+            return
+        self._log_locked("info", f"换盘期间暂缓接收新拉取，已暂缓 {len(jobs)} 个未完成复制")
+        for job in jobs:
+            job.lease.clear()
+
+    def _release_jobs_locked(self, jobs: list[LayerJob]) -> None:
+        if not jobs:
+            return
+        for job in jobs:
+            if job.paused_by_slide:
+                job.paused_by_slide = False
+                job.parked.clear()
+            job.lease.set()
+        self._cond.notify_all()
+
+    def _copy_layers_to(
+        self, source: Path, dest: Path, slide: Slide
+    ) -> str | None:
+        """Copy all complete layer files from source mount to dest mount.
+
+        Returns ``None`` on success or an error message.  A layer that vanishes
+        from the old disk before it was copied means the source is not intact;
+        that aborts without touching the control record.
+        """
+        copied = 0
+        source_layers = source / "layers"
+        dest_layers = dest / "layers"
+        dest_layers.mkdir(parents=True, exist_ok=True)
+        for rt in list(self._layers.values()):
+            if not rt.complete:
+                continue
+            if self._shutting_down:
+                return "进程停止，换盘未完成"
+            src = self._final_path_for(source_layers, rt.spec.digest)
+            dst = self._final_path_for(dest_layers, rt.spec.digest)
+            size = rt.spec.size_bytes
+            # Layer names are content-addressed digests, so a same-size copy on
+            # the replacement (from an earlier attempt at this swap) holds the
+            # same bytes and does not need to be rewritten.
+            if not self._file_matches(dst, size):
+                if not self._file_matches(src, size):
+                    return f"旧盘缺少完整层 {rt.spec.digest.split(':', 1)[1][:12]}"
+                try:
+                    shutil.copyfile(src, dst)
+                    with open(dst, "rb+") as fh:
+                        os.fsync(fh.fileno())
+                except OSError as exc:
+                    return f"复制层 {rt.spec.digest.split(':', 1)[1][:12]} 失败：{exc}"
+                if not self._file_matches(dst, size):
+                    return f"层 {rt.spec.digest.split(':', 1)[1][:12]} 复制后大小不符"
+            copied += 1
+            with self._lock:
+                slide.bytes_copied += size
+                slide.layers_copied = copied
+                self._cond.notify_all()
+        return None
+
+    @staticmethod
+    def _file_matches(path: Path, size: int) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size == size
+        except OSError:
+            return False
+
+    def _verify_replacement(self, dest: Path) -> str | None:
+        for rt in self._layers.values():
+            if not rt.complete:
+                continue
+            path = self._final_path_for(dest / "layers", rt.spec.digest)
+            if not self._file_matches(path, rt.spec.size_bytes):
+                return f"替换盘缺少完整层 {rt.spec.digest.split(':', 1)[1][:12]}"
+        return None
+
+    def _slide_worker(self, slide: Slide) -> None:
+        try:
+            with self._lock:
+                jobs = [
+                    rt.job
+                    for rt in self._layers.values()
+                    if rt.job is not None and not rt.complete
+                ]
+                slide.waiting_layers = len(jobs)
+                if not self._wait_quiescent_locked(slide, jobs):
+                    slide.status = "failed"
+                    slide.error = "换盘在等待复制暂停时被中断，仍使用原盘"
+                    slide.finished_at = _utcnow()
+                    self._release_jobs_locked(jobs)
+                    self._accepting_pulls = True
+                    self._slide = None
+                    try:
+                        self._save_disk_state_locked()
+                    except OSError:
+                        pass
+                    self._cond.notify_all()
+                    return
+                self._hold_jobs_locked(jobs)
+                self._accepting_pulls = False
+
+            error = self._copy_layers_to(slide.from_dir, slide.to_dir, slide)
+            if error is None:
+                error = self._verify_replacement(slide.to_dir)
+
+            with self._lock:
+                if error is None:
+                    slide.status = "switching"
+                    self._save_disk_state_locked()
+                    self._active_role = "new"
+                    self._resolve_layers_dir()
+                    try:
+                        self._save_disk_state_locked()
+                        switched = True
+                    except OSError as exc:
+                        self._active_role = "old"
+                        self._resolve_layers_dir()
+                        try:
+                            self._save_disk_state_locked()
+                        except OSError:
+                            pass
+                        switched = False
+                        error = f"切换控制状态写入失败：{exc}"
+                    if switched:
+                        # Copies paused through the swap must publish on the
+                        # replacement disk once they are released.
+                        for rt in self._layers.values():
+                            if rt.job is not None and not rt.complete:
+                                rt.job.final_path = self._final_path(rt.spec.digest)
+                else:
+                    switched = False
+
+                if error is not None or not switched:
+                    slide.status = "failed"
+                    slide.error = error or "切换失败，仍使用原盘"
+                    slide.finished_at = _utcnow()
+                    self._release_jobs_locked(jobs)
+                    self._accepting_pulls = True
+                    self._slide = None
+                    try:
+                        self._save_disk_state_locked()
+                    except OSError:
+                        pass
+                    self._log_locked(
+                        "error",
+                        f"{slide.id} 换盘失败，继续使用旧盘：{slide.error}",
+                    )
+                    self._cond.notify_all()
+                    return
+
+                # The replacement is active.
+                slide.status = "done"
+                slide.finished_at = _utcnow()
+                slide.bytes_copied = slide.bytes_total
+                slide.layers_copied = slide.layers_total
+                try:
+                    self._save_disk_state_locked()
+                except OSError:
+                    pass
+                self._log_locked(
+                    "info",
+                    f"{slide.id} 换盘完成：{slide.layers_total} 个完整层已在替换盘可用，"
+                    f"旧盘 {slide.from_dir} 可以卸载",
+                )
+                self._release_jobs_locked(jobs)
+                self._accepting_pulls = True
+                self._slide = None
+                self._cond.notify_all()
+        except Exception as exc:  # noqa: BLE001 - surfaced as slide failure
+            with self._lock:
+                if self._slide is slide:
+                    slide.status = "failed"
+                    slide.error = f"换盘异常：{exc}"
+                    slide.finished_at = _utcnow()
+                    self._release_jobs_locked(
+                        [rt.job for rt in self._layers.values() if rt.job is not None]
+                    )
+                    self._accepting_pulls = True
+                    self._slide = None
+                    try:
+                        self._save_disk_state_locked()
+                    except OSError:
+                        pass
+                    self._cond.notify_all()
+                self._log_locked("error", f"{slide.id} 换盘异常：{exc}")
+
+    def _prune_incomplete_active_disk_locked(self) -> None:
+        """Remove replacement-disk leftovers from before a restart.
+
+        Only called when the old disk is still active: the replacement mount is
+        defined as empty, so any layer file there was left by an earlier swap
+        attempt that never switched.  Removing it keeps the next attempt from
+        trusting a stale file whose bytes may not match the catalog.  Only
+        files present before this process started are removed; files copied by
+        the current process are never touched.
+        """
+        if self._active_role != "old":
+            return
+        new_layers = self.new_disk_dir / "layers"
+        try:
+            stale = sorted(new_layers.glob("*.layer"))
+        except OSError:
+            return
+        for path in stale:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            self._shutting_down = True
+            jobs = [
+                rt.job for rt in self._layers.values() if rt.job is not None
+            ]
+            for job in jobs:
+                self._request_stop_locked(job)
+                job.paused = False
+                job.lease.set()
+            self._cond.notify_all()
+            slide_thread = self._slide_thread
+        for job in jobs:
+            job.finished.wait(timeout=timeout)
+        if slide_thread is not None:
+            slide_thread.join(timeout=timeout)
+
+    # ------------------------------------------------------------------
     # pull lifecycle
     # ------------------------------------------------------------------
     def request_pull(self, image_name: str) -> dict[str, Any]:
@@ -432,6 +1005,8 @@ class CacheManager:
             image = self.catalog.images.get(image_name)
             if image is None:
                 raise NotFound(f"未知镜像：{image_name}")
+            if not self._accepting_pulls:
+                raise Conflict("换盘进行中，暂缓接收新的拉取")
             digests = self._image_layer_digests(image)
 
             additional = sum(
@@ -675,12 +1250,50 @@ class CacheManager:
         for order in finished[:drop]:
             self._orders.pop(order.id, None)
 
+    def _publish_locked(self, job: LayerJob) -> None:
+        """Move a verified temp partial onto the active cache disk.
+
+        The temp partial lives on the working volume while the final layer
+        lives on a cache-disk mount, so the rename crosses a filesystem
+        boundary.  ``os.replace`` would fail with EXDEV there; stage the bytes
+        next to the final file first and rename within that filesystem.
+        """
+        with self._lock:
+            final = job.final_path
+        try:
+            os.replace(job.temp_path, final)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EPERM):
+                raise
+        staging = final.with_name(final.name + ".incoming")
+        try:
+            shutil.copyfile(job.temp_path, staging)
+            with open(staging, "rb+") as fh:
+                os.fsync(fh.fileno())
+            os.replace(staging, final)
+        finally:
+            # Only remove staging on failure; on success the rename consumed it.
+            if staging.exists():
+                try:
+                    staging.unlink()
+                except OSError:
+                    pass
+        try:
+            os.unlink(job.temp_path)
+        except OSError:
+            pass
+
     # ------------------------------------------------------------------
     # background copy
     # ------------------------------------------------------------------
     def _maybe_pause_locked(self, job: LayerJob) -> bool:
         if job.paused:
+            # Marked parked before releasing the lock: from this point the
+            # copy thread performs no writes, so a disk swap may move files.
+            job.parked.set()
             self._cond.wait()
+            job.parked.clear()
             return True
         if job.pause_requested:
             job.pause_requested = False
@@ -713,9 +1326,16 @@ class CacheManager:
             with open(job.spec.source, "rb") as src, open(job.temp_path, "wb") as dst:
                 while True:
                     with self._lock:
+                        while not job.lease.is_set() and not job.stop_requested:
+                            job.parked.set()
+                            self._cond.notify_all()
+                            self._cond.wait(timeout=0.5)
+                        job.parked.clear()
                         if job.stop_requested:
                             break
                         if self._maybe_pause_locked(job):
+                            # Parked while paused: a swap can move files now.
+                            job.parked.set()
                             continue
                     chunk = src.read(self.settings.chunk_bytes)
                     if not chunk:
@@ -748,9 +1368,8 @@ class CacheManager:
                 if job.hasher.hexdigest() != job.spec.hex:
                     error = "内容摘要校验失败"
                 else:
-                    with self._lock:
-                        os.replace(job.temp_path, job.final_path)
-                        success = True
+                    self._publish_locked(job)
+                    success = True
         except Exception as exc:  # noqa: BLE001 - surfaced through order state
             error = f"复制失败：{exc}"
 
@@ -759,6 +1378,7 @@ class CacheManager:
                 rt.complete = True
                 rt.job = None
                 job.state = "complete"
+                job.parked.clear()
                 self._refs.pop(job.spec.digest, None)
                 self._log_locked(
                     "info",
@@ -766,6 +1386,7 @@ class CacheManager:
                 )
                 self._check_orders_ready_locked()
                 self._cond.notify_all()
+            job.finished.set()
             job.done.set()
             return
 
@@ -792,5 +1413,7 @@ class CacheManager:
                     "info",
                     f"层 {job.spec.digest.split(':', 1)[1][:12]} 已停写并清理临时文件",
                 )
+            job.parked.clear()
             self._cond.notify_all()
+        job.finished.set()
         job.done.set()

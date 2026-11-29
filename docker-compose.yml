@@ -11,14 +11,26 @@ services:
     environment:
       # Total bytes the cache may occupy, complete plus in-flight reservations.
       CACHE_QUOTA_BYTES: "${CACHE_QUOTA_BYTES:-64MiB}"
+      # Working volume: temp partials, pins and cache-disk control state.
       CACHE_DATA_DIR: /data
+      # Two independent mounts model the old cache disk and its empty
+      # replacement. Layers live in <mount>/layers on whichever is active.
+      CACHE_OLD_DISK_DIR: /cache-old
+      CACHE_NEW_DISK_DIR: /cache-new
       CACHE_CATALOG: /app/catalog/catalog.yaml
       COPY_CHUNK_BYTES: "${COPY_CHUNK_BYTES:-512KiB}"
       COPY_DELAY_MS: "${COPY_DELAY_MS:-40}"
       MAX_ORDERS: "${MAX_ORDERS:-30}"
     volumes:
-      # Cache payloads live outside the container so restarts keep layers.
-      - cache-data:/data
+      # Working volume: survives restarts and stays when the old disk is
+      # detached, so paused byte progress, pins and the active-disk record are
+      # never lost by a swap.
+      - cache-work:/data
+      # Old cache disk. After a successful swap this mount can be removed and
+      # the container restarted: the control record points at the new disk.
+      - cache-disk-old:/cache-old
+      # Empty replacement disk, used from the moment a swap switches over.
+      - cache-disk-new:/cache-new
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"]
       interval: 15s
@@ -27,4 +39,6 @@ services:
       start_period: 10s
 
 volumes:
-  cache-data:
+  cache-work:
+  cache-disk-old:
+  cache-disk-new:
